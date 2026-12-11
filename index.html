@@ -87,6 +87,8 @@ body{font-family:'DM Sans',sans-serif;background:var(--bg);color:var(--text);fon
 .dup-row:hover{background:var(--bg)}
 .dup-main{flex:1;min-width:0}
 .dup-note{color:var(--text3);font-style:italic}
+.rp-why{font-size:11.5px;color:var(--text2);margin-top:2px;line-height:1.35}
+.rp-skip{font-size:12px;color:var(--amber);padding:7px 4px;border-bottom:1px solid var(--border);line-height:1.4}
 .dup-n{font-family:'DM Mono',monospace;font-size:11px;color:var(--red);white-space:nowrap}
 /* v1.0.9: floating cell editor */
 .cell-editor{position:fixed;z-index:450;width:262px;max-width:calc(100vw - 16px);box-sizing:border-box;background:var(--surface);border:2px solid var(--blue);border-radius:8px;box-shadow:0 8px 28px rgba(0,0,0,.22);padding:9px;display:flex;flex-direction:column;gap:7px;font-family:'DM Sans',sans-serif}
@@ -716,7 +718,7 @@ textarea.fc{resize:vertical;min-height:52px}
       <div class="mm-item" onclick="closeMobileMenu();undo()" id="mmUndo">↩ Undo</div>
       <div class="mm-item" onclick="closeMobileMenu();redo()" id="mmRedo">↪ Redo</div>
       <div class="mm-item" onclick="closeMobileMenu();clearAllMonth()" style="color:var(--red)">⊘ Clear all entries this month</div>
-      <div class="mm-item" onclick="closeMobileMenu();openDuplicatesDialog()">🧹 Find duplicate entries</div>
+      <div class="mm-item" onclick="closeMobileMenu();openRepairDialog()">🧹 Repair data</div>
     </div>
     <div class="mm-section">
       <div class="mm-label">Export</div>
@@ -1134,6 +1136,7 @@ async function bootApp(){
   await loadAll();
   renderAll();
   restoreQuickNotesPanel(); // v1.0.8
+  checkRepairNeeded();      // v1.0.11
 }
 
 
@@ -3715,6 +3718,114 @@ function closeSB(){
   sbState=null;
 }
 
+// ── Smart repair (v1.0.11) ──
+// Finds copies left stacked up by the old "only the first 1,000 rows load" bug and plans their removal.
+// Every copy the app makes saves its rows with consecutive ids, so a "batch" is a run of consecutive ids.
+// Rules (conservative — when unsure it leaves things alone and says so):
+//  1. Several batches (2+ rows each) in one category & month = stacked copies. Keep the batch you edited
+//     (confirmed / restyled / differs from the previous month's copy source), else the newest. If more than
+//     one batch has edits, or the batches don't resemble each other, skip it.
+//  2. Identical leftover rows that are untouched forecast copies are removed. Confirmed or styled rows never are.
+const _MON=m=>MONTHS[m].slice(0,3);
+function _rk(e,dim){const day=Math.min(parseInt(e.date.slice(8,10),10),dim);return day+'|'+Number(e.amount).toFixed(2)+'|'+(e.note||'').trim().toLowerCase();}
+function _repairClusters(rows){
+  const s=[...rows].sort((a,b)=>a.id-b.id),out=[];let cur=[];
+  s.forEach(e=>{if(cur.length&&e.id-cur[cur.length-1].id>200){out.push(cur);cur=[];}cur.push(e);});
+  if(cur.length)out.push(cur);
+  return out;
+}
+function buildRepairPlan(){
+  const items=[],groups=new Map();
+  entries.forEach(e=>{const k=e.category+'|'+e.date.slice(0,7);if(!groups.has(k))groups.set(k,[]);groups.get(k).push(e);});
+  groups.forEach(rows=>{
+    const cat=rows[0].category,y=+rows[0].date.slice(0,4),m=+rows[0].date.slice(5,7)-1;
+    const dim=new Date(y,m+1,0).getDate();
+    const label=`${_MON(m)} ${y} · ${cat}`,sortKey=`${y}-${String(m).padStart(2,'0')}-${cat}`;
+    let pm=m-1,py=y;if(pm<0){pm=11;py--;}
+    const refMonth=`${py}-${String(pm+1).padStart(2,'0')}`,ref=new Map();
+    entries.forEach(e=>{if(e.category===cat&&e.date.slice(0,7)===refMonth){const k=_rk(e,dim);ref.set(k,(ref.get(k)||0)+1);}});
+    const touched=list=>{const r=new Map(ref);let t=0;list.forEach(e=>{
+      if(e.status!=='forecast'||cellStyles[e.id]){t++;return;}
+      if(!ref.size)return;
+      const k=_rk(e,dim),c=r.get(k)||0;if(c>0)r.set(k,c-1);else t++;});return t;};
+    const removed=new Set();
+    const cl=_repairClusters(rows).filter(c=>c.length>=2);
+    if(cl.length>=2){
+      const info=cl.map(c=>({rows:c,t:touched(c),newest:c[c.length-1].id})).sort((a,b)=>b.t-a.t||b.newest-a.newest);
+      const keep=info[0],others=info.slice(1),keepKeys=new Set(keep.rows.map(e=>_rk(e,dim)));
+      const edited=others.some(o=>o.t>0);
+      const odd=others.some(o=>o.rows.filter(e=>keepKeys.has(_rk(e,dim))).length<0.6*o.rows.length); // must really be copies of the kept batch
+      if(edited)items.push({label,sortKey,remove:[],skip:`${cl.length} stacked copies, and more than one has your edits — left alone`});
+      else if(odd)items.push({label,sortKey,remove:[],skip:`${cl.length} stacked copies that differ from each other — left alone`});
+      else{
+        const rem=others.flatMap(o=>o.rows);rem.forEach(e=>removed.add(e.id));
+        items.push({label,sortKey,remove:rem,why:`${cl.length} stacked copies (${cl.map(c=>c.length).join(' + ')} entries) — keeps ${keep.t?'the one with your edits':'the newest'}, ${keep.rows.length} entries`});
+      }
+    }
+    const byKey=new Map();
+    rows.filter(e=>!removed.has(e.id)).forEach(e=>{const k=[e.date,Number(e.amount).toFixed(2),(e.note||'').trim().toLowerCase()].join('|');if(!byKey.has(k))byKey.set(k,[]);byKey.get(k).push(e);});
+    const lo=[];
+    if(ref.size)byKey.forEach(g=>{if(g.length<2)return;
+      const allowed=Math.max(1,ref.get(_rk(g[0],dim))||0); // real identical pairs in the source are legitimate
+      const s=[...g].sort((a,b)=>(a.status==='confirmed'?0:1)-(b.status==='confirmed'?0:1)||a.id-b.id);
+      s.slice(allowed).forEach(e=>{if(e.status==='forecast'&&!cellStyles[e.id])lo.push(e);});});
+    if(lo.length)items.push({label,sortKey,remove:lo,why:`${lo.length} identical leftover cop${lo.length===1?'y':'ies'}`});
+  });
+  items.sort((a,b)=>a.sortKey.localeCompare(b.sortKey));
+  return items;
+}
+let _repairPlan=[];
+function openRepairDialog(){
+  closeRepairBanner();
+  _repairPlan=buildRepairPlan();
+  const fix=_repairPlan.map((it,i)=>({it,i})).filter(x=>x.it.remove.length),skip=_repairPlan.filter(i=>i.skip);
+  document.getElementById('m-title').textContent='Repair data';
+  const manual='<button class="btn btn-sm btn-ghost" onclick="openDuplicatesDialog()" title="Review every set of identical entries yourself">Manual duplicate finder</button>';
+  if(!fix.length&&!skip.length){
+    document.getElementById('m-body').innerHTML=`<p style="font-size:13px;color:var(--text2)">Nothing to repair ✓ — no stacked or leftover copies found across ${entries.length} entries.</p>`;
+    document.getElementById('m-foot').innerHTML=`${manual}<div style="flex:1"></div><button class="btn btn-sm" onclick="closeModal()">Close</button>`;
+  } else {
+    const rows=fix.map(({it,i})=>`<label class="dup-row"><input type="checkbox" class="rp-cb" data-i="${i}" checked onchange="repairUpdateCount()">
+      <span class="dup-main"><b>${_escHTML(it.label)}</b><div class="rp-why">${_escHTML(it.why)}</div></span><span class="dup-n">remove ${it.remove.length}</span></label>`).join('');
+    const skips=skip.map(it=>`<div class="rp-skip">⚠ <b>${_escHTML(it.label)}</b> — ${_escHTML(it.skip)}</div>`).join('');
+    document.getElementById('m-body').innerHTML=`<p style="font-size:12.5px;color:var(--text2);margin-bottom:10px;line-height:1.5">Scanned ${entries.length} entries across all months. Everything below is a hidden copy left by the old bug; your edited entries are always the ones kept. Untick anything you want to leave. Undo brings it all back.</p>${rows}${skips?`<div style="margin-top:12px;font-size:11px;color:var(--text3);font-family:'DM Mono',monospace;text-transform:uppercase;letter-spacing:.05em">Needs a look</div>${skips}`:''}`;
+    document.getElementById('m-foot').innerHTML=`<button class="btn btn-sm" onclick="closeModal()">Cancel</button>${manual}<div style="flex:1"></div><button class="btn btn-sm btn-danger" id="rpGoBtn" onclick="runRepair()">Repair</button>`;
+    repairUpdateCount();
+  }
+  document.getElementById('modal').classList.remove('hidden');
+}
+function repairUpdateCount(){
+  let n=0;document.querySelectorAll('.rp-cb:checked').forEach(cb=>{n+=_repairPlan[+cb.dataset.i].remove.length;});
+  const b=document.getElementById('rpGoBtn');
+  if(b){b.textContent=n?`Remove ${n} ${n===1?'entry':'entries'}`:'Nothing ticked';b.disabled=!n;}
+}
+async function runRepair(){
+  const ids=[];
+  document.querySelectorAll('.rp-cb:checked').forEach(cb=>{_repairPlan[+cb.dataset.i].remove.forEach(e=>ids.push(e.id));});
+  closeModal();
+  if(!ids.length)return;
+  pushUndo();
+  logAction('deleted',{category:'repair',amount:0,note:`${ids.length} leftover copies removed`});
+  const rem=new Set(ids);
+  entries=entries.filter(e=>!rem.has(e.id));
+  ids.forEach(id=>{delete cellStyles[id];});
+  await deleteEntriesDB(ids);
+  saveCS();renderAll();refreshSB();checkRepairNeeded();
+}
+function closeRepairBanner(){const b=document.getElementById('repairBanner');if(b)b.remove();}
+function checkRepairNeeded(){
+  const n=buildRepairPlan().reduce((s,i)=>s+i.remove.length,0);
+  let b=document.getElementById('repairBanner');
+  if(!n){if(b)b.remove();return n;}
+  if(!b){
+    b=document.createElement('div');b.id='repairBanner';
+    b.style.cssText='background:var(--amber-bg);border-bottom:1px solid #fcd34d;color:var(--amber);padding:9px 14px;font-size:12.5px;display:flex;align-items:center;gap:10px;flex-wrap:wrap';
+    const topbar=document.querySelector('.topbar');topbar.parentNode.insertBefore(b,topbar.nextSibling);
+  }
+  b.innerHTML=`<span style="font-weight:600">🧹 ${n} hidden leftover ${n===1?'copy':'copies'} found (from the old copy bug)</span><span style="color:var(--text2)">Review and remove them in one click.</span><span style="flex:1"></span><button class="btn btn-sm btn-p" onclick="openRepairDialog()">Review &amp; repair</button><button class="btn btn-sm btn-ghost" onclick="closeRepairBanner()">✕</button>`;
+  return n;
+}
+
 // ── Duplicate finder (v1.0.10) ──
 // Same category + date + amount + note = a duplicate. Keeps one (a confirmed one if there is one,
 // otherwise the oldest) and offers to remove the extras. Nothing is removed without your tick.
@@ -4037,7 +4148,7 @@ function renderCats(){
     <span style="font-weight:500;color:var(--text)">Hide settings apply to <span style="font-family:'DM Mono',monospace">${MONTHS[cm]} ${cy}</span></span> and all future new months.
     A category can only be hidden if empty in the selected month. Past months are not affected.
   </div>
-  <div style="margin-bottom:14px"><button class="btn btn-sm" onclick="openDuplicatesDialog()" title="Find identical entries (same category, date, amount, note) across all months">🧹 Find duplicate entries</button></div>`;
+  <div style="margin-bottom:14px"><button class="btn btn-sm btn-p" onclick="openRepairDialog()" title="Find and remove copies left stacked up by the old bug">🧹 Repair data</button> <button class="btn btn-sm" onclick="openDuplicatesDialog()" title="Review every set of identical entries yourself">Find duplicates (manual)</button></div>`;
   ['income','spend'].forEach(type=>{
     const list=cats.filter(c=>c.type===type);
     html+=`<div class="cs"><div class="csh"><span>${type==='income'?'Income categories':'Spend categories'}</span><button class="btn btn-sm" onclick="addCat('${type}')">+ Add</button></div>`;
